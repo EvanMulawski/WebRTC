@@ -20,7 +20,8 @@ export class VideoRTC extends HTMLElement {
 
         this.DISCONNECT_TIMEOUT = 5000;
         this.RECONNECT_TIMEOUT = 15000;
-        this.RESUME_TIMEOUT = 2000;
+        this.WATCHDOG_INTERVAL = 2000;
+        this.WATCHDOG_TICKS = 2; // frozen for this many intervals => reconnect
 
         this.CODECS = [
             'avc1.640029',      // H.264 high 4.1 (Chromecast 1st and 2nd Gen)
@@ -131,10 +132,10 @@ export class VideoRTC extends HTMLElement {
         this.reconnectTID = 0;
 
         /**
-         * [internal] Resume check TimeoutID.
+         * [internal] Frozen video watchdog IntervalID.
          * @type {number}
          */
-        this.resumeTID = 0;
+        this.watchdogTID = 0;
 
         /**
          * [internal] Handler for receiving Binary from WebSocket.
@@ -217,12 +218,12 @@ export class VideoRTC extends HTMLElement {
         }
 
         this.onconnect();
+        this.startWatchdog();
     }
 
     /**
      * Resume playback of a still open stream after the element comes back to the screen
-     * (e.g. Home Assistant dashboard view change). If playback doesn't actually resume
-     * (paused, frozen frame, dead peer connection), reconnect from scratch.
+     * (e.g. Home Assistant dashboard view change). The watchdog reconnects if it stays frozen.
      */
     resume() {
         const seek = this.video.seekable;
@@ -231,24 +232,68 @@ export class VideoRTC extends HTMLElement {
         }
         this.play();
 
-        if (this.resumeTID) clearTimeout(this.resumeTID);
-        this.resumeTID = 0;
+        // right after a resume a paused video also counts as frozen
+        this.resumePending = true;
+        this.stallTicks = 0;
+        this.lastFrames = this.frameCount();
+    }
 
-        // still loading, the usual connect/reconnect logic takes care of it
-        if (this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+    /**
+     * Number of decoded video frames. Unlike `currentTime`, it stops when the picture freezes,
+     * also for WebRTC (MediaStream `currentTime` keeps running even without new frames).
+     * @return {number} -1 if unsupported
+     */
+    frameCount() {
+        const v = this.video;
+        if (v.getVideoPlaybackQuality) return v.getVideoPlaybackQuality().totalVideoFrames;
+        if ('webkitDecodedFrameCount' in v) return v.webkitDecodedFrameCount;
+        return -1;
+    }
 
-        const startTime = this.video.currentTime;
-        this.resumeTID = setTimeout(() => {
-            this.resumeTID = 0;
-            if (!this.isConnected || this.disconnectTID || (!this.ws && !this.pc)) return;
+    startWatchdog() {
+        if (this.watchdogTID) return;
+        this.stallTicks = 0;
+        this.lastFrames = this.frameCount();
+        this.watchdogTID = setInterval(() => this.watchdog(), this.WATCHDOG_INTERVAL);
+    }
 
-            const pcDead = this.pc && ['failed', 'disconnected', 'closed'].includes(this.pc.connectionState);
-            const stalled = this.video.paused || this.video.currentTime === startTime;
-            if (pcDead || stalled) {
-                console.debug('VideoRTC: stream did not resume, reconnecting');
-                this.reconnect();
-            }
-        }, this.RESUME_TIMEOUT);
+    stopWatchdog() {
+        if (!this.watchdogTID) return;
+        clearInterval(this.watchdogTID);
+        this.watchdogTID = 0;
+    }
+
+    /**
+     * Reconnect when the video is on screen but no new frames are decoded.
+     */
+    watchdog() {
+        const v = this.video;
+        const frames = this.frameCount();
+
+        // skip: not on screen, not streaming, audio only, no frames yet (or counter unsupported),
+        // or paused by the user
+        const active = this.isConnected && !this.disconnectTID && !document.hidden &&
+            (this.ws || this.pc) && v.videoWidth > 0 && frames > 0;
+        if (!active || (v.paused && !this.resumePending)) {
+            this.stallTicks = 0;
+            this.lastFrames = frames;
+            return;
+        }
+
+        if (frames === this.lastFrames) {
+            this.stallTicks++;
+        } else {
+            this.stallTicks = 0;
+            this.resumePending = false;
+        }
+        this.lastFrames = frames;
+
+        if (this.stallTicks >= this.WATCHDOG_TICKS) {
+            console.warn('VideoRTC: video frozen, reconnecting', {paused: v.paused, pc: this.pc && this.pc.connectionState});
+            this.stallTicks = 0;
+            this.resumePending = false;
+            this.reconnect();
+        }
     }
 
     /**
@@ -268,6 +313,8 @@ export class VideoRTC extends HTMLElement {
      * document's DOM.
      */
     disconnectedCallback() {
+        this.stopWatchdog();
+
         if (this.background || this.disconnectTID) return;
         if (this.wsState === WebSocket.CLOSED && this.pcState === WebSocket.CLOSED) return;
 
@@ -364,11 +411,6 @@ export class VideoRTC extends HTMLElement {
     }
 
     ondisconnect() {
-        if (this.resumeTID) {
-            clearTimeout(this.resumeTID);
-            this.resumeTID = 0;
-        }
-
         this.wsState = WebSocket.CLOSED;
         if (this.ws) {
             this.ws.close();
