@@ -20,8 +20,10 @@ export class VideoRTC extends HTMLElement {
 
         this.DISCONNECT_TIMEOUT = 5000;
         this.RECONNECT_TIMEOUT = 15000;
-        this.WATCHDOG_INTERVAL = 2000;
-        this.WATCHDOG_TICKS = 2; // frozen for this many intervals => reconnect
+        this.WATCHDOG_INTERVAL = 1000;
+        this.WATCHDOG_TICKS = 3; // frozen for this many intervals => reconnect
+        this.RESUME_CHECK_TIMEOUT = 1000; // fast check right after coming back to the screen
+        this.RESUME_MIN_FRAMES = 2; // fewer new frames than this during the fast check => reconnect
 
         this.CODECS = [
             'avc1.640029',      // H.264 high 4.1 (Chromecast 1st and 2nd Gen)
@@ -138,6 +140,12 @@ export class VideoRTC extends HTMLElement {
         this.watchdogTID = 0;
 
         /**
+         * [internal] Fast resume check TimeoutID.
+         * @type {number}
+         */
+        this.resumeTID = 0;
+
+        /**
          * [internal] Handler for receiving Binary from WebSocket.
          * @type {Function}
          */
@@ -236,6 +244,29 @@ export class VideoRTC extends HTMLElement {
         this.resumePending = true;
         this.stallTicks = 0;
         this.lastFrames = this.frameCount();
+
+        // Fast path: a stream that froze while off screen usually shows at most one new frame
+        // (the seek to the live edge), so don't wait for the watchdog.
+        this.clearResumeCheck();
+        const startFrames = this.lastFrames;
+        if (startFrames <= 0) return; // nothing decoded yet (still loading) or counter unsupported
+        this.resumeTID = setTimeout(() => {
+            this.resumeTID = 0;
+            if (!this.isConnected || this.disconnectTID || document.hidden || (!this.ws && !this.pc)) return;
+            if (!this.video.videoWidth) return; // audio only
+
+            const newFrames = this.frameCount() - startFrames;
+            if (newFrames < this.RESUME_MIN_FRAMES) {
+                console.warn('VideoRTC: video did not resume, reconnecting', {newFrames, paused: this.video.paused});
+                this.reconnect();
+            }
+        }, this.RESUME_CHECK_TIMEOUT);
+    }
+
+    clearResumeCheck() {
+        if (!this.resumeTID) return;
+        clearTimeout(this.resumeTID);
+        this.resumeTID = 0;
     }
 
     /**
@@ -300,6 +331,9 @@ export class VideoRTC extends HTMLElement {
      * Close the current stream and open a new one.
      */
     reconnect() {
+        this.clearResumeCheck();
+        this.stallTicks = 0;
+        this.resumePending = false;
         if (this.reconnectTID) {
             clearTimeout(this.reconnectTID);
             this.reconnectTID = 0;
@@ -314,6 +348,7 @@ export class VideoRTC extends HTMLElement {
      */
     disconnectedCallback() {
         this.stopWatchdog();
+        this.clearResumeCheck();
 
         if (this.background || this.disconnectTID) return;
         if (this.wsState === WebSocket.CLOSED && this.pcState === WebSocket.CLOSED) return;
