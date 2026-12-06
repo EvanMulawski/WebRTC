@@ -77,17 +77,31 @@ class WebRTCCamera extends VideoRTC {
 
     ondisconnect() {
         super.ondisconnect();
-        if (this._unsubscribeMutedEntityListener) {
-            this._unsubscribeMutedEntityListener();
-        }
+        // keep 'Loading..' so a pending `onconnect` isn't started twice
+        if (this.querySelector('.mode').innerText !== 'Loading..') this.setStatus('');
     }
 
     setMuted(muted) {
         this.video.muted = !!muted;
     }
 
+    /**
+     * Sync mute with `muted_entity`. Applied only when the entity state changes,
+     * so the user can still toggle the volume in between.
+     */
+    updateMutedEntity() {
+        if (!this.config || !this.config.muted_entity || !this.video || !this._hass) return;
+        const state = this._hass.states[this.config.muted_entity];
+        const value = state ? state.state : undefined;
+        if (value === this._mutedEntityState) return;
+        this._mutedEntityState = value;
+        this.setMuted(value === 'on');
+    }
+
     set hass(hass) {
         this._hass = hass;
+        // Hass sets this on every state change, so no extra subscription is needed for `muted_entity`
+        this.updateMutedEntity();
         this.onhass.forEach(fn => fn());
         // if card in vertical stack - `hass` property assign after `onconnect`
         //this.onconnect();
@@ -159,16 +173,6 @@ class WebRTCCamera extends VideoRTC {
         if (divMode === 'Loading..') return;
 
         this.setStatus('Loading..');
-
-        if (this.config.muted_entity) {
-          this._unsubscribeMutedEntityListener = this._hass.connection.subscribeMessage(
-            msg => {
-              const state = this._hass.states[this.config.muted_entity];
-              this.setMuted(state?.state === "on");
-            },
-            { type: "subscribe_entities" }
-          );
-        }
 
         this.hass.callWS({
             type: 'auth/sign_path', path: '/api/webrtc/ws'
@@ -289,7 +293,8 @@ class WebRTCCamera extends VideoRTC {
         const mode = this.querySelector('.mode');
         mode.addEventListener('click', () => this.nextStream(true));
 
-        if (!this.config.muted_entity && this.config.muted) this.video.muted = true;
+        if (this.config.muted_entity) this.updateMutedEntity();
+        else if (this.config.muted) this.video.muted = true;
         if (this.config.poster_remote) this.video.poster = this.config.poster;
         // without a poster, Android WebView draws its grey play-button placeholder whenever the video has
         // no frame (before the first one and while switching MSE -> WebRTC). A transparent image hides it;

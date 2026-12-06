@@ -20,6 +20,7 @@ export class VideoRTC extends HTMLElement {
 
         this.DISCONNECT_TIMEOUT = 5000;
         this.RECONNECT_TIMEOUT = 15000;
+        this.RESUME_TIMEOUT = 2000;
 
         this.CODECS = [
             'avc1.640029',      // H.264 high 4.1 (Chromecast 1st and 2nd Gen)
@@ -130,6 +131,12 @@ export class VideoRTC extends HTMLElement {
         this.reconnectTID = 0;
 
         /**
+         * [internal] Resume check TimeoutID.
+         * @type {number}
+         */
+        this.resumeTID = 0;
+
+        /**
          * [internal] Handler for receiving Binary from WebSocket.
          * @type {Function}
          */
@@ -164,6 +171,9 @@ export class VideoRTC extends HTMLElement {
      * https://developer.chrome.com/blog/autoplay/
      */
     play() {
+        // nothing to play (stream was torn down), don't let the autoplay fallback mute the video
+        if (!this.video.src && !this.video.srcObject) return;
+
         this.video.play().catch(() => {
             if (!this.video.muted) {
                 this.video.muted = true;
@@ -201,16 +211,56 @@ export class VideoRTC extends HTMLElement {
 
         // because video autopause on disconnected from DOM
         if (this.video) {
-            const seek = this.video.seekable;
-            if (seek.length > 0) {
-                this.video.currentTime = seek.end(seek.length - 1);
-            }
-            this.play();
+            if (this.ws || this.pc) this.resume();
         } else {
             this.oninit();
         }
 
         this.onconnect();
+    }
+
+    /**
+     * Resume playback of a still open stream after the element comes back to the screen
+     * (e.g. Home Assistant dashboard view change). If playback doesn't actually resume
+     * (paused, frozen frame, dead peer connection), reconnect from scratch.
+     */
+    resume() {
+        const seek = this.video.seekable;
+        if (seek.length > 0) {
+            this.video.currentTime = seek.end(seek.length - 1);
+        }
+        this.play();
+
+        if (this.resumeTID) clearTimeout(this.resumeTID);
+        this.resumeTID = 0;
+
+        // still loading, the usual connect/reconnect logic takes care of it
+        if (this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+
+        const startTime = this.video.currentTime;
+        this.resumeTID = setTimeout(() => {
+            this.resumeTID = 0;
+            if (!this.isConnected || this.disconnectTID || (!this.ws && !this.pc)) return;
+
+            const pcDead = this.pc && ['failed', 'disconnected', 'closed'].includes(this.pc.connectionState);
+            const stalled = this.video.paused || this.video.currentTime === startTime;
+            if (pcDead || stalled) {
+                console.debug('VideoRTC: stream did not resume, reconnecting');
+                this.reconnect();
+            }
+        }, this.RESUME_TIMEOUT);
+    }
+
+    /**
+     * Close the current stream and open a new one.
+     */
+    reconnect() {
+        if (this.reconnectTID) {
+            clearTimeout(this.reconnectTID);
+            this.reconnectTID = 0;
+        }
+        this.ondisconnect();
+        setTimeout(() => this.onconnect(), 100); // wait ws.close event
     }
 
     /**
@@ -299,15 +349,26 @@ export class VideoRTC extends HTMLElement {
 
         this.connectTS = Date.now();
 
-        this.ws = new WebSocket(this.wsURL);
-        this.ws.binaryType = 'arraybuffer';
-        this.ws.addEventListener('open', () => this.onopen());
-        this.ws.addEventListener('close', () => this.onclose());
+        const ws = new WebSocket(this.wsURL);
+        ws.binaryType = 'arraybuffer';
+        // ignore events from an old socket after a reconnect
+        ws.addEventListener('open', () => {
+            if (ws === this.ws) this.onopen();
+        });
+        ws.addEventListener('close', () => {
+            if (ws === this.ws) this.onclose();
+        });
+        this.ws = ws;
 
         return true;
     }
 
     ondisconnect() {
+        if (this.resumeTID) {
+            clearTimeout(this.resumeTID);
+            this.resumeTID = 0;
+        }
+
         this.wsState = WebSocket.CLOSED;
         if (this.ws) {
             this.ws.close();
@@ -323,8 +384,10 @@ export class VideoRTC extends HTMLElement {
             this.pc = null;
         }
 
-        this.video.src = '';
+        // `src = ''` resolves to the page URL and fires a fake `error` event, remove the attribute instead
+        this.video.removeAttribute('src');
         this.video.srcObject = null;
+        this.video.load();
     }
 
     /**
@@ -497,6 +560,8 @@ export class VideoRTC extends HTMLElement {
         });
 
         pc.addEventListener('connectionstatechange', () => {
+            if (pc !== this.pc) return; // old connection after a reconnect
+
             if (pc.connectionState === 'connected') {
                 const tracks = pc.getTransceivers()
                     .filter(tr => tr.currentDirection === 'recvonly') // skip inactive
@@ -532,6 +597,11 @@ export class VideoRTC extends HTMLElement {
                 case 'error':
                     if (!msg.value.includes('webrtc/offer')) return;
                     pc.close();
+                    if (pc === this.pc) {
+                        // otherwise a stale `this.pc` blocks every future `onconnect`
+                        this.pcState = WebSocket.CLOSED;
+                        this.pc = null;
+                    }
             }
         };
 
